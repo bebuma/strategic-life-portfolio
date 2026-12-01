@@ -8,6 +8,7 @@ plot in which bubble size encodes the fraction of a week spent on each metric.
 from __future__ import annotations
 
 import argparse
+import csv
 import re
 import sys
 from dataclasses import dataclass
@@ -26,6 +27,7 @@ if not hasattr(np, "Inf"):
     np.Inf = np.inf  # type: ignore[attr-defined]
 
 from adjustText import adjust_text  # noqa: E402  (after the np shim above)
+from matplotlib.lines import Line2D
 
 
 # ---------------------------------------------------------------------------
@@ -63,12 +65,11 @@ METRIC_TO_SLA: Final[Mapping[str, str]] = {
 }
 
 MINUTES_PER_WEEK: Final[int] = 7 * 24 * 60
-BUBBLE_SIZE_SCALE: Final[float] = 50_000.0
+BUBBLE_SIZE_SCALE: Final[float] = 12_000.0
 RATING_MIN: Final[float] = 0.0
 RATING_MAX: Final[float] = 10.0
 RATING_MID: Final[float] = (RATING_MIN + RATING_MAX) / 2
-LABEL_NUDGE: Final[float] = 0.5
-LABEL_FLIP_THRESHOLD: Final[float] = RATING_MAX - LABEL_NUDGE
+CSV_FIELDS: Final[tuple[str, ...]] = ("metric", "importance", "satisfaction", "time_minutes")
 
 _TIME_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"^\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*$"
@@ -125,7 +126,7 @@ def parse_time_to_minutes(time_str: str) -> int:
     if not cleaned:
         raise InvalidTimeInputError("Time string is empty.")
 
-    if cleaned.isdigit():
+    if cleaned.isdecimal():
         return int(cleaned) * 60
 
     match = _TIME_PATTERN.fullmatch(cleaned)
@@ -165,7 +166,10 @@ def prompt_time(metric: str) -> int:
     while True:
         raw = input(f"  Time invested in {metric} (e.g. 1, 30m, 1h40m): ")
         try:
-            return parse_time_to_minutes(raw)
+            minutes = parse_time_to_minutes(raw)
+            if minutes > MINUTES_PER_WEEK:
+                raise InvalidTimeInputError("A week contains at most 168 hours.")
+            return minutes
         except InvalidTimeInputError as exc:
             print(f"Invalid time: {exc}. Try again.", file=sys.stderr)
 
@@ -202,6 +206,59 @@ def collect_entries(metric_to_sla: Mapping[str, str]) -> list[MetricEntry]:
     return entries
 
 
+def load_entries(path: Path) -> list[MetricEntry]:
+    """Read one CSV snapshot using the built-in metric names."""
+    with path.open(encoding="utf-8-sig", newline="") as source:
+        reader = csv.DictReader(source, strict=True)
+        if sorted(reader.fieldnames or []) != sorted(CSV_FIELDS):
+            raise ValueError(f"Expected CSV columns: {', '.join(CSV_FIELDS)}.")
+
+        entries = []
+        seen = set()
+        for row in reader:
+            location = f"CSV line {reader.line_num}"
+            if None in row or any(value is None for value in row.values()):
+                raise ValueError(f"{location}: expected four fields.")
+            metric = row["metric"].strip()
+            if metric not in METRIC_TO_SLA:
+                raise ValueError(f"{location}: unknown metric {metric!r}.")
+            if metric in seen:
+                raise ValueError(f"{location}: duplicate metric {metric!r}.")
+
+            ratings = {}
+            for field in ("importance", "satisfaction"):
+                try:
+                    value = float(row[field])
+                except ValueError:
+                    raise ValueError(f"{location}: {field} must be a number from 0 to 10.") from None
+                if not RATING_MIN <= value <= RATING_MAX:
+                    raise ValueError(f"{location}: {field} must be a number from 0 to 10.")
+
+                ratings[field] = value
+
+            minutes = row["time_minutes"].strip()
+            if not minutes.isdecimal() or int(minutes) > MINUTES_PER_WEEK:
+                raise ValueError(f"{location}: time_minutes must be a whole number from 0 to {MINUTES_PER_WEEK}.")
+
+            entries.append(MetricEntry(metric, ratings["importance"], ratings["satisfaction"], int(minutes)))
+            seen.add(metric)
+
+    if not entries:
+        raise ValueError("CSV must contain at least one metric.")
+    return entries
+
+
+def summarize(data: pd.DataFrame) -> pd.DataFrame:
+    """Rank metrics by the difference between importance and satisfaction."""
+    return data.assign(
+        Area=data["Metric"].map(METRIC_TO_SLA),
+        Gap=(data["Importance"] - data["Satisfaction"]).round(10),
+        Hours_per_week=(data["Time"] / 60).round(2),
+    ).sort_values(["Gap", "Importance", "Metric"], ascending=[False, False, True])[
+        ["Metric", "Area", "Importance", "Satisfaction", "Gap", "Hours_per_week"]
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Plotting
 # ---------------------------------------------------------------------------
@@ -226,13 +283,6 @@ def entries_to_dataframe(entries: Iterable[MetricEntry]) -> pd.DataFrame:
     return df.sort_values("Time", ascending=False).reset_index(drop=True)
 
 
-def _nudge(value: float) -> float:
-    """Offset a label coordinate off its anchor, flipping near the upper edge."""
-    if value > LABEL_FLIP_THRESHOLD:
-        return value - LABEL_NUDGE
-    return value + LABEL_NUDGE
-
-
 def plot_portfolio(
     data: pd.DataFrame,
     *,
@@ -253,39 +303,64 @@ def plot_portfolio(
         The configured matplotlib :class:`~matplotlib.figure.Figure`. The
         caller owns the figure and is responsible for saving/showing/closing it.
     """
-    fig, ax = plt.subplots(figsize=(8, 8))
-    labels: list[plt.Text] = []
-    for row in data.itertuples(index=False):
-        color = sla_colors[metric_to_sla[row.Metric]]
-        bubble_size = (row.Time / MINUTES_PER_WEEK) * BUBBLE_SIZE_SCALE
-        ax.scatter(
-            row.Satisfaction,
-            row.Importance,
-            s=bubble_size,
-            color=color,
-            alpha=1,
-            edgecolors="w",
-            linewidth=0.5,
-        )
-        text_x, text_y = _nudge(row.Satisfaction), _nudge(row.Importance)
-        ax.plot(
-            [row.Satisfaction, text_x],
-            [row.Importance, text_y],
-            color="gray",
-            linestyle="--",
-            linewidth=0.5,
-        )
-        labels.append(ax.text(text_x, text_y, row.Metric, fontsize=9))
+    fig, ax = plt.subplots(figsize=(11, 8))
+    fig.subplots_adjust(left=0.09, right=0.97, top=0.90, bottom=0.25)
+    ax.set(
+        xlim=(RATING_MIN - 0.4, RATING_MAX + 0.4),
+        ylim=(RATING_MIN - 0.4, RATING_MAX + 0.4),
+        xlabel="Satisfaction (0–10)",
+        ylabel="Importance (0–10)",
+        title=title,
+    )
+    ax.title.set_fontweight("bold")
+    ax.set_xticks(range(0, 11, 2))
+    ax.set_yticks(range(0, 11, 2))
+    ax.set_axisbelow(True)
+    ax.grid(color="#e7ebee")
+    ax.axvline(RATING_MID, color="#687880", linestyle="--", linewidth=1)
+    ax.axhline(RATING_MID, color="#687880", linestyle="--", linewidth=1)
 
-    adjust_text(labels, ax=ax)
-    ax.set_xlim(RATING_MIN, RATING_MAX)
-    ax.set_ylim(RATING_MIN, RATING_MAX)
-    ax.set_xlabel("Satisfaction")
-    ax.set_ylabel("Importance")
-    ax.set_title(title)
-    ax.grid(True)
-    ax.axvline(x=RATING_MID, color="gray", linestyle="--")
-    ax.axhline(y=RATING_MID, color="gray", linestyle="--")
+    labels: list[plt.Text] = []
+    used_areas = set()
+    for row in data.itertuples(index=False):
+        area = metric_to_sla[row.Metric]
+        used_areas.add(area)
+        if row.Time:
+            ax.scatter(
+                row.Satisfaction, row.Importance, s=row.Time / MINUTES_PER_WEEK * BUBBLE_SIZE_SCALE,
+                color=sla_colors[area], edgecolors="#263746", linewidth=0.7,
+            )
+        else:
+            ax.scatter(row.Satisfaction, row.Importance, marker="x", s=30, color=sla_colors[area])
+        align_right = row.Satisfaction > 7.5
+        offset = 0.26 + 1.6 * (row.Time / MINUTES_PER_WEEK) ** 0.5
+        labels.append(ax.text(
+            row.Satisfaction + (-offset if align_right else offset), row.Importance + 0.10,
+            row.Metric, ha="right" if align_right else "left", va="center",
+            fontsize=8.5, color="#182c3a",
+        ))
+
+    adjust_text(
+        labels, ax=ax, iter_lim=300, force_pull=(0, 0),
+        target_x=data["Satisfaction"], target_y=data["Importance"],
+        x=data["Satisfaction"], y=data["Importance"],
+        arrowprops={"arrowstyle": "-", "color": "#687880", "lw": 0.65},
+    )
+    category_handles = [
+        Line2D([], [], marker="o", linestyle="none", markerfacecolor=color, markeredgecolor="#263746", label=area)
+        for area, color in sla_colors.items() if area in used_areas
+    ]
+    fig.legend(handles=category_handles, loc="lower center", bbox_to_anchor=(0.5, 0.10), ncols=3, frameon=False)
+    time_handles = [
+        Line2D([], [], marker="o", linestyle="none", markerfacecolor="none", markeredgecolor="#263746",
+               markersize=(hours * 60 / MINUTES_PER_WEEK * BUBBLE_SIZE_SCALE) ** 0.5, label=f"{hours} h")
+        for hours in (1, 5, 10)
+    ]
+    zero_handle = Line2D([], [], marker="x", linestyle="none", color="#263746", label="0 h")
+    fig.legend(
+        handles=[zero_handle, *time_handles], title="Time per week", loc="lower center",
+        bbox_to_anchor=(0.5, 0.015), ncols=4, frameon=False, handletextpad=0.8, columnspacing=2.8,
+    )
     return fig
 
 
@@ -297,7 +372,7 @@ def save_figure(fig: plt.Figure, output_dir: Path, name: str) -> Path:
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     target = output_dir / (name if Path(name).suffix else f"{name}.png")
-    fig.savefig(target)
+    fig.savefig(target, dpi=150)
     return target
 
 
@@ -347,15 +422,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Strategic Life Portfolio plotter."
     )
-    parser.add_argument(
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
         "--interactive",
         action="store_true",
         help="Prompt for every metric instead of using the built-in demo data.",
     )
+    source.add_argument("--input", type=Path, help="Read ratings from a CSV snapshot.")
+    parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIR, help="Directory for the chart.")
+    parser.add_argument("--summary-csv", type=Path, help="Save the ranked scores to this CSV file.")
     parser.add_argument(
         "--name",
         default=None,
-        help="Output filename stem (default: prompt the user, or 'Anonymous').",
+        help="Output filename (default: input stem, interactive name, or Anonymous).",
     )
     parser.add_argument(
         "--no-show",
@@ -374,23 +453,52 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     print_welcome()
 
-    if args.interactive:
-        name = args.name or prompt_name()
-        entries: Sequence[MetricEntry] = collect_entries(METRIC_TO_SLA)
-    else:
-        name = args.name or "Anonymous"
-        entries = DEMO_ENTRIES
+    try:
+        if args.interactive:
+            name = args.name or prompt_name()
+            entries: Sequence[MetricEntry] = collect_entries(METRIC_TO_SLA)
+        elif args.input:
+            name = args.name or args.input.stem
+            entries = load_entries(args.input)
+        else:
+            name = args.name or "Anonymous"
+            entries = DEMO_ENTRIES
 
-    data = entries_to_dataframe(entries)
-    fig = plot_portfolio(
-        data, sla_colors=SLA_COLORS, metric_to_sla=METRIC_TO_SLA
-    )
-    out_path = save_figure(fig, OUTPUT_DIR, name)
-    print(f"\nSaved plot to {out_path}")
-    if not args.no_show:
-        plt.show()
-    plt.close(fig)
-    print("Thank you! :)")
+        if Path(name).name != name or name in (".", ".."):
+            raise ValueError("Name must be a filename. Use --output-dir for the directory.")
+        data = entries_to_dataframe(entries)
+        summary = summarize(data)
+        chart_name = name if Path(name).suffix else f"{name}.png"
+        chart_path = (args.output_dir / chart_name).resolve()
+        if args.input and chart_path == args.input.resolve():
+            raise ValueError("Choose a different path for the chart and input CSV.")
+        if args.summary_csv:
+            if args.summary_csv.resolve() == chart_path:
+                raise ValueError("The chart and summary require different output paths.")
+            if args.input and args.summary_csv.resolve() == args.input.resolve():
+                raise ValueError("Choose a different path for the summary and input CSV.")
+        fig = plot_portfolio(data, sla_colors=SLA_COLORS, metric_to_sla=METRIC_TO_SLA)
+        try:
+            out_path = save_figure(fig, args.output_dir, name)
+            if args.summary_csv:
+                args.summary_csv.parent.mkdir(parents=True, exist_ok=True)
+                summary.to_csv(args.summary_csv, index=False)
+                print(f"Saved summary to {args.summary_csv}")
+            if not args.no_show:
+                plt.show()
+        finally:
+            plt.close(fig)
+    except (ValueError, OSError, csv.Error, EOFError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    print(f"Saved chart to {out_path}")
+    positive_gaps = summary.loc[summary["Gap"].gt(0), ["Metric", "Gap", "Hours_per_week"]].head(3)
+    if positive_gaps.empty:
+        print("No importance rating exceeds its satisfaction rating.")
+    else:
+        print("\nLargest gaps between importance and satisfaction")
+        print(positive_gaps.to_string(index=False))
     return 0
 
 

@@ -1,32 +1,37 @@
+<!--
+# Change Log
+- 2026-12-01: Added CSV inputs, a ranked summary, and a chart with scale and category legends.
+-->
+
 # Strategic Life Portfolio
 
-Welcome to the **Strategic Life Portfolio** project! This tool is designed to help you visualize and analyze personal metrics across various strategic life areas (SLAs). By gathering data on importance, satisfaction, and time invested in different activities, the tool creates a 2x2 matrix plot to help you better understand and manage your life.
+A small Python tool for reviewing how you spend your time. Rate how important an activity is to you, how satisfied you are with it, and how much time you spend on it in a typical week. The chart makes it easier to spot activities that matter to you and feel less satisfying.
 
-## Table of Contents
+![Demo chart showing satisfaction on the horizontal axis, importance on the vertical axis, and time per week as bubble size](examples/demo.png)
 
-- [Introduction](#introduction)
-- [Features](#features)
-- [Installation](#installation)
-- [Usage](#usage)
-- [Contributing](#contributing)
-- [License](#license)
+## Run the demo
 
-## Introduction
+With Python 3.10 or later, run these commands from the repository folder.
 
-The Strategic Life Portfolio project aims to provide insights into how you allocate your time and effort across different areas of your life. By visualizing these metrics, you can identify areas for improvement and ensure that your efforts align with your personal goals and values.
+```bash
+python3 -m pip install -r requirements.txt
+python3 strategic_life_plots.py --no-show
+```
 
-## Features
+This saves the example chart to `output/Anonymous.png` and prints the three largest positive gaps. The ratings in the demo are illustrative.
 
-- **User-Friendly Input**: Collects user data on the importance, satisfaction, and time invested in various activities.
-- **Data Visualization**: Generates a clear and informative 2x2 matrix plot to represent the collected metrics.
-- **Customizable SLAs and Metrics**: Allows customization of strategic life areas and associated metrics.
-- **Interactive Plot**: Adjusts text labels to avoid overlap, making the plot easy to read.
+## Use your own ratings
 
-## Installation
+Copy [the demo CSV](examples/demo.csv) to `scratch/my-review.csv` and edit the values. Keep the four column names, use the listed activity names, and include only the rows you want to review. Importance and satisfaction can be any number from 0 to 10. Enter weekly time as whole minutes.
 
-To get started with the Strategic Life Portfolio project, follow these steps:
+```bash
+python3 strategic_life_plots.py --input scratch/my-review.csv --no-show --summary-csv output/my-review-summary.csv
+```
 
-1. **Clone the Repository**:
-   ```bash
-   git clone https://github.com/your-username/strategic-life-portfolio.git
-   cd strategic-life-portfolio
+The chart is saved as `output/my-review.png`. Use `--name` to change the filename or `--output-dir` to change the folder. To enter all the ratings at the terminal, run `python3 strategic_life_plots.py --interactive` instead. For weekly time, the prompts accept durations such as `45m` or `2h30m`. The `scratch/` and `output/` folders are ignored by Git.
+
+## Read the chart and summary
+
+- The upper left shows activities rated above 5 for importance and below 5 for satisfaction. The dashed lines mark the midpoint of each scale.
+- Colors identify life areas. Bubble area is proportional to weekly time. An × marks zero hours.
+- The summary ranks activities by **importance minus satisfaction**. A score of 9 for importance and 4 for satisfaction gives a gap of 5 points. Use the gap to decide what to reflect on. The right response could involve time, expectations, or something else entirely.

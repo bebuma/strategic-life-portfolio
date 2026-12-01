@@ -1,0 +1,4 @@
+adjustText>=1.1.1
+matplotlib>=3.7
+numpy
+pandas
